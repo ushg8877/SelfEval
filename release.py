@@ -14,8 +14,9 @@ ROOT = Path(__file__).resolve().parent
 PLAYER = (
     "README.md", "selfeval", "selfeval-studio", "install.sh", "selfeval.desktop",
     "selfeval-studio.desktop", "selfeval.svg", "selfeval-mime.xml", "meter.c",
-    "boxed.py", "candidate.py", "exam.py", "final_round.py", "gui.py", "history.py", "judge.py",
+    "boxed.py", "candidate.py", "exam.py", "final_round.py", "function_grader.py", "gui.py", "history.py", "judge.py",
     "linuxrunner.py", "menu.py", "packages.py", "service.py", "studio.py", "studio_data.py",
+    "duplex.py", "try_interaction.py",
     "docs/manual-zh.pdf",
 )
 SOURCE = PLAYER + (

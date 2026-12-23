@@ -8,7 +8,7 @@ import tarfile
 
 APP = "kamome-selfeval"
 BASE = "usr/share/" + APP
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 
 
 def tar_gz(files):
@@ -65,7 +65,8 @@ def build(player, destination, *, bundled_exam=None):
     if "Icon=selfeval" not in desktop.splitlines() or "usr/share/icons/hicolor/scalable/apps/selfeval.svg" not in files:
         raise ValueError("desktop icon missing")
     for required in ("selfeval", "selfeval-studio", "studio.py", "studio_data.py", "gui.py",
-                     "candidate.py", "exam.py", "history.py", "final_round.py", "meter.c"):
+                     "candidate.py", "exam.py", "history.py", "final_round.py", "function_grader.py", "meter.c",
+                     "duplex.py", "try_interaction.py"):
         if BASE + "/" + required not in files:
             raise ValueError("missing application file: " + required)
     wrapper = '#!/bin/sh\nexec /bin/sh /usr/share/kamome-selfeval/selfeval "$@"\n'

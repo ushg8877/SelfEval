@@ -5,6 +5,7 @@
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
@@ -35,9 +36,47 @@ static void child_error(int pipe_fd, int err)
     _exit(125);
 }
 
+/* Receive stdin/stdout after bwrap starts, so its monitor never owns them. */
+static int receive_pipes(int fd)
+{
+    int pipes[2];
+    union {
+        struct cmsghdr align;
+        char bytes[CMSG_SPACE(sizeof(pipes))];
+    } control;
+    char tag;
+    struct iovec iov = {&tag, 1};
+    struct msghdr msg = {
+        .msg_iov = &iov, .msg_iovlen = 1,
+        .msg_control = control.bytes, .msg_controllen = sizeof(control.bytes)
+    };
+    ssize_t n;
+    do {
+        n = recvmsg(fd, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0) return -1;
+    struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
+    if (n != 1 || tag != 'P' || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+        !c || c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
+        c->cmsg_len != CMSG_LEN(sizeof(pipes))) {
+        errno = EINVAL;
+        return -1;
+    }
+    memcpy(pipes, CMSG_DATA(c), sizeof(pipes));
+    if (dup2(pipes[0], STDIN_FILENO) < 0 || dup2(pipes[1], STDOUT_FILENO) < 0) return -1;
+    close(pipes[0]);
+    close(pipes[1]);
+    return 0;
+}
+
 int main(int argc, char *argv[])
 {
     if (argc < 3) return 125;
+    int private_stdio = !strcmp(argv[1], "--pipes");
+    if (private_stdio) {
+        if (argc < 4) return 125;
+        ++argv;
+    }
     char *end;
     errno = 0;
     long value = strtol(argv[1], &end, 10);
@@ -45,6 +84,7 @@ int main(int argc, char *argv[])
     int fd = (int)value;
 
     if (prctl(PR_SET_DUMPABLE, 0, 0L, 0L, 0L) < 0) return startup_error(fd, errno);
+    if (private_stdio && receive_pipes(fd) < 0) return startup_error(fd, errno);
     struct sigaction sa = {.sa_handler = SIG_DFL};
     sigemptyset(&sa.sa_mask);
     if (sigaction(SIGCHLD, &sa, NULL) < 0) return startup_error(fd, errno);
@@ -62,6 +102,10 @@ int main(int argc, char *argv[])
     }
 
     close(errors[1]);
+    /* Only the program should hold the pipes open during an interaction. */
+    close(STDIN_FILENO);
+    close(STDOUT_FILENO);
+    close(STDERR_FILENO);
     int status;
     struct rusage usage;
     pid_t finished;

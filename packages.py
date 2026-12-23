@@ -1,4 +1,4 @@
-"""Read traditional QOJ test packages without executing code from the archive."""
+"""Read QOJ packages and check any function-task libraries before use."""
 from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
@@ -28,8 +28,30 @@ _KEY = re.compile(
     r"|(?:input|output)_(?:pre|suf)|problem_name|full_score|score_precision"
     r"|subtask_(?:end|score|type)_[1-9]\d*|aux_file_[1-9]\d*"
     r"|(?:checker|standard|validator)_(?:time|memory|output)_limit"
-    r"|selfeval_(?:checker|file_io|compiler)"
+    r"|selfeval_(?:checker|file_io|compiler|function|implementer|interactor|public_only|sample_prefix)"
 )
+
+# Legacy pre-reviewed interfaces. Custom libraries always require isolation.
+# Player handouts use the public grader, never the private judge library.
+_GIFT_HEADER = "6000671ed96239d6cb855ae1159fb0e14dea932920cc3fd745661f23409f5614"
+_COLOR_HEADER = "5cdd110391d528b889228ac7dd013e941c8fd6cb7c91d7bcb40bc70888a10810"
+_LIBRARIES = {
+    "gift": {
+        "public/gift.h": _GIFT_HEADER,
+        "public/grader.cpp": "cc85044a2c8667252739ed36e494daddc5461808f5003e6ad3a8bb3cd33dd30a",
+        "public/gift.cpp": "e4e0f709ef0495b7014eeefe08e636ee31f5b72f5587515dd6e06475818b949c",
+        "official/gift.h": _GIFT_HEADER,
+        "official/grader.cpp": "f63a2df3b26b9ffcd46a62d60e1cb914f6c118d9b319d31a715a20c527efe968",
+        "official/gift_hash.h": "ca0a52c97e8d2806071e40ad652486bd516935bf9c5bf28d4d6814b3861f498d",
+    },
+    "color": {
+        "public/color.h": _COLOR_HEADER,
+        "public/grader.cpp": "44b0eddb2a8770d8bcfa5b370ced9f51aa12d578aad527463242fb1a55ca73ea",
+        "public/color.cpp": "769e630b346221e8795b3961971e68e7704712582429af11dc1b23492c086f7d",
+        "official/color.h": _COLOR_HEADER,
+        "official/grader.cpp": "ec840cdf9dfe987d3afb0fb205c9eec1328ab231095e9ed30979908011680238",
+    },
+}
 
 
 def _decimal(value, name):
@@ -156,6 +178,19 @@ class Package:
         self.compiler = c.get("selfeval_compiler", "gnu++17")
         if self.compiler not in COMPILERS:
             raise PackageError("不支持此编译参数")
+        self.custom = "selfeval_implementer" in c or "selfeval_interactor" in c
+        if sum(k in c for k in ("selfeval_function", "selfeval_implementer", "selfeval_interactor")) > 1:
+            raise PackageError("请只选一种交互方式。")
+        self.function = c.get("selfeval_function", c.get("selfeval_implementer"))
+        self.interactor = c.get("selfeval_interactor")
+        self.library = self.function or self.interactor
+        self.sample_prefix = c.get("selfeval_sample_prefix", "")
+        if self.sample_prefix and not FILE_BASE.fullmatch(self.sample_prefix):
+            raise PackageError("样例文件名前缀无效")
+        self.public_files = {}
+        self.has_official = "selfeval_public_only" not in c
+        if not self.has_official and (not self.library or c["selfeval_public_only"] != "on"):
+            raise PackageError("无效的交互题样例模式")
         local_checker = c.get("selfeval_checker")
         if local_checker is not None and (local_checker != "noi-text" or "use_builtin_checker" in c):
             raise PackageError("本地检查器配置无效")
@@ -191,6 +226,10 @@ class Package:
             begin = end + 1
         if self.groups and (begin != self.n_tests + 1 or sum(g[2] for g in self.groups) != self._full):
             raise PackageError("子任务应覆盖全部正式点，分值之和应为满分")
+        if self.custom:
+            self._load_custom(files)
+        elif self.function:
+            self._load_libraries(files)
         for extra, count in ((False, self.n_tests), (True, self.n_ex_tests)):
             for i in range(1, count + 1):
                 for name in self._names(i, extra):
@@ -200,6 +239,52 @@ class Package:
                         raise PackageError(f"数据文件超过本地单文件 2 GiB 限制：{name}")
                 self.limits(i, extra)
 
+    def _load_custom(self, files):
+        name = self.library
+        if not FILE_BASE.fullmatch(name) or name in ("gift", "color", "interactor", "grader", "main"):
+            raise PackageError("交互题文件名无效或与系统保留名称冲突。")
+        if (self.file_io or not self.n_samples or self.compiler != "gnu++17"
+                or self.checker != "noi-text" or self.sample_prefix != name):
+            raise PackageError("交互题需要 GNU++17、标准流、公开样例和与接口同名的样例前缀。")
+        # Only bounded, fixed leaf names can be staged. No arbitrary command line,
+        # binary, build script or archive-provided Python module is ever loaded.
+        sources = ("interactor.cpp",) if self.interactor else ("grader.cpp", name + ".h")
+        needed = {"public/" + name + ".cpp", "public/readme.txt"}
+        needed.update("public/" + f for f in sources)
+        if self.has_official:
+            needed.update("official/" + f for f in sources)
+        if {f for f in files if f.startswith(("public/", "official/"))} != needed:
+            raise PackageError("交互题的公开附件或正式库缺失，或存在多余的库文件。")
+        for key in sorted(needed):
+            data = self._read_small(key, 512 * 1024)
+            if not data.strip() or b"\0" in data:
+                raise PackageError("交互题源文件应为非空文本：" + key)
+            if key.startswith("public/"):
+                self.public_files[key[7:]] = data
+            elif key.endswith(".h") and data != self._read_small("public/" + name + ".h", 512 * 1024):
+                raise PackageError("公开与正式函数声明必须使用同一份头文件。")
+
+    def _load_libraries(self, files):
+        if (self.function not in _LIBRARIES or self.file_io or not self.n_samples
+                or self.compiler != "c++14" or self.checker != "noi-text"):
+            raise PackageError("函数题须使用支持的接口、标准流、C++14 和公开样例")
+        if self.function == "color" and self.has_official:
+            if (self.n_tests != 3 or self.full_score != 100
+                    or self.groups != [(1, 1, 3), (2, 2, 3), (3, 3, 94)]):
+                raise PackageError("彩线须有 3 个独立测试点，依次为 3、3、94 分")
+        needed = {name: digest for name, digest in _LIBRARIES[self.function].items()
+                  if self.has_official or name.startswith("public/")}
+        entries = {name for name in files if name.startswith(("public/", "official/"))}
+        if entries != set(needed) | {"public/readme.txt"}:
+            raise PackageError("函数题的交互库或选手附件不全，或含有未支持的文件")
+        for name, expected in needed.items():
+            data = self._read_small(name, 128 * 1024)
+            if sha256(data).hexdigest() != expected:
+                raise PackageError("函数题文件与已核验版本不一致：" + name)
+            if name.startswith("public/"):
+                self.public_files[name.split("/", 1)[1]] = data
+        self.public_files["readme.txt"] = self._read_small("public/readme.txt", 65536)
+
     def _read_small(self, name, limit):
         entry = self.archive.getinfo(self._prefix + name)
         if entry.file_size > limit:
@@ -208,7 +293,8 @@ class Package:
 
     def _names(self, i, extra):
         c = self.config
-        prefix = "ex_" if extra else ""
+        # An exported function sample pack only needs one copy of large samples.
+        prefix = "ex_" if extra or not self.has_official else ""
         return tuple(f"{prefix}{c.get(kind + '_pre', c.get('problem_name', ''))}{i}.{c.get(kind + '_suf', suffix)}"
                      for kind, suffix in (("input", "in"), ("output", "ans")))
 

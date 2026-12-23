@@ -238,6 +238,7 @@ class SelfEval:
         self.paper_btn.grid(row=0, column=2)
         self.details_frame, self.details = self.table(right, [("样例", 72), ("结果", 68), ("用时", 76), ("内存", 76)])
         self.details.tag_configure("pass", foreground="#205d3c")
+        self.details.tag_configure("partial", foreground="#945700")
         self.details.tag_configure("fail", foreground="#9b331c")
         self.details.bind("<<TreeviewSelect>>", self.select_case)
         self.summary_label = ttk.Label(right, textvariable=self.summary, wraplength=380)
@@ -901,7 +902,7 @@ class SelfEval:
                 self.history.item(row, values=values)
             else:
                 row = self.history.insert("", index, values=values)
-            self.history_data[row] = dict(time="总评", pid=pid, mode="final", cases=[],
+            self.history_data[row] = dict(time="总评", pid=pid, mode="final", cases=result.get("cases", []),
                                           summary=f"{score} 分　{result['summary']}", note="", failure=None)
 
     def change_problem(self, _event=None):
@@ -1210,8 +1211,12 @@ class SelfEval:
 
     def display_case(self, idx, case):
         ms, kb = case.get("time_ms"), case.get("memory_kb")
-        self.details.insert("", "end", iid=str(idx), tags=("pass" if case["status"] == "AC" else "fail",),
-                            values=(case["number"], case["status"], "—" if ms is None else f"{ms} ms",
+        tag = {"AC": "pass", "PARTIAL": "partial"}.get(case["status"], "fail")
+        result = case["status"]
+        if tag == "partial":
+            result = f"{case['score']:g}/{case['max_score']:g}"
+        self.details.insert("", "end", iid=str(idx), tags=(tag,),
+                            values=(case["number"], result, "—" if ms is None else f"{ms} ms",
                                     "—" if kb is None else f"{kb / 1024:.1f} MiB"))
 
     def select_case(self, _event=None):
@@ -1222,7 +1227,12 @@ class SelfEval:
             if index < len(record["cases"]):
                 c = record["cases"][index]
                 unit = "样例" if record["mode"] == "samples" else "测试点"
-                self.set_note(c.get("message") or f"{unit} {c['number']}　{c['status']}")
+                text = f"{unit} {c['number']}　{c['status']}"
+                if "score" in c and "max_score" in c:
+                    text += f"　得分 {c['score']:g}/{c['max_score']:g}"
+                if "queries" in c:
+                    text += f"　最大询问次数 {c['queries']}"
+                self.set_note(c.get("message") or text)
 
     def set_note(self, text):
         if not text:

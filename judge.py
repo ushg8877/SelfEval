@@ -1,7 +1,6 @@
 """Local practice judge. Only run your own trusted C++ sources."""
 import argparse
 from contextlib import contextmanager
-from io import BytesIO
 import json
 import locale
 import os
@@ -12,6 +11,7 @@ from uuid import uuid4
 from zipfile import BadZipFile
 
 from packages import COMPILERS, Package
+from function_grader import COLOR_POINTS, color_sample_feedback, grade_color, prepare_sources
 
 
 _ENV_REASONS = {
@@ -28,6 +28,7 @@ _ENV_REASONS = {
     "platform": "请在 Linux 上运行正式评测。",
     "runner": "本机评测环境未能启动，请检查评测依赖和系统权限。",
     "data": "无法完成正式数据校验，请联系组题人检查赛包。",
+    "interactor": "交互库编译或运行失败，请联系组题人检查交互库和数据。",
 }
 _ENV_PHASES = {"prepare": "准备评测", "compile": "编译", "run": "运行测试程序"}
 
@@ -121,8 +122,7 @@ def evaluate(package, source, mode, *, on_event=None, cancel=None, compiler=None
         if not sys.platform.startswith("linux"):
             return finish("ERROR", "请在 Linux 上运行这个自测工具。")
         from linuxrunner import run_program
-        if boxed:
-            from boxed import boxed_argv
+        from boxed import boxed_argv
         source = Path(source).resolve(strict=True)
         if not source.is_file() or source.suffix.lower() not in {".cpp", ".cc", ".cxx", ".c++"} and source.suffix != ".C":
             return finish("ERROR", "请选择 C++ 源文件（.cpp、.cc 或 .cxx）。")
@@ -131,8 +131,18 @@ def evaluate(package, source, mode, *, on_event=None, cancel=None, compiler=None
         cc = shutil.which(str(compiler or os.environ.get("CXX") or "g++"))
         if not cc:
             return finish("ERROR", "找不到 g++。请设置 PATH 或将 CXX 设为编译器的完整路径。")
-        data = package if isinstance(package, BytesIO) else resolve_package(package)
+        data = (package if hasattr(package, "read") and hasattr(package, "seek")
+                else resolve_package(package))
         with Package(data) as pkg, scratch() as tmp:
+            # Custom C++ comes from the contest author. Isolate it even for
+            # sample runs and CLI use, irrespective of the caller's defaults.
+            peer = getattr(pkg, "interactor", None)
+            if getattr(pkg, "custom", False):
+                boxed = True
+                cc = "/usr/bin/g++"
+            if mode == "full" and not pkg.has_official:
+                return finish("ERROR", "此样例包不包含正式评测库。")
+            scored_color = pkg.function == "color" and mode == "full"
             if mode == "full":
                 result["score"] = 0
                 result["max_score"] = pkg.full_score
@@ -156,9 +166,15 @@ def evaluate(package, source, mode, *, on_event=None, cancel=None, compiler=None
             event({"kind": "progress", "message": f"正在编译 {pkg.compiler.upper()}…"})
             build_log = root / "compile.err"
             phase = "compile"
-            command = [cc, *COMPILERS[pkg.compiler], "./" + source.name, "-o", str(executable)]
+            if pkg.function:
+                source = prepare_sources(pkg, source, root / "sources", mode == "full")
+            command = [cc, *COMPILERS[pkg.compiler], "./" + source.name]
+            if pkg.function:
+                command.append("./grader.cpp")
+            command += ["-o", str(executable)]
             if boxed:
-                command = boxed_argv(command, source.parent, "compile", executable)
+                options = dict(function=pkg.function, official=mode == "full") if pkg.function else {}
+                command = boxed_argv(command, source.parent, "compile", executable, **options)
             build = run_program(command, source.parent, empty, root / "compile.out",
                                 build_log, 60, 2048, 16)
             if build["status"] != "OK" or not executable.is_file():
@@ -166,6 +182,27 @@ def evaluate(package, source, mode, *, on_event=None, cancel=None, compiler=None
                     return finish("ERROR", build.get("message") or "无法启动本地编译器。")
                 result["diagnostic"] = read_diagnostic(build_log) or build.get("message", "")
                 return finish("CE", "编译失败。")
+
+            if peer:
+                from duplex import run_interactive
+                if cancel is not None and cancel.is_set():
+                    return finish("CANCELLED", "评测已停止。")
+                event({"kind": "progress", "message": "正在编译交互库…"})
+                peer_src, peer_build = root / "peer-src", root / "peer-build"
+                peer_src.mkdir()
+                peer_build.mkdir()
+                peer_bin = peer_build / "solution"
+                prefix = "official/" if mode == "full" else "public/"
+                (peer_src / "interactor.cpp").write_bytes(pkg.archive.read(
+                    pkg._prefix + prefix + "interactor.cpp"))
+                args = [cc, *COMPILERS[pkg.compiler], "./interactor.cpp", "-o", str(peer_bin)]
+                peer_compile = boxed_argv(args, peer_src, "compile", peer_bin)
+                built = run_program(peer_compile, peer_src, empty, root / "peer.out",
+                                    root / "peer.err", 60, 2048, 16)
+                if built["status"] != "OK" or not peer_bin.is_file():
+                    result["environment_reason"] = ("interactor" if built["status"] != "ERROR"
+                                                    else environment_reason(built.get("message", "")))
+                    return finish("ERROR", "交互库编译失败。")
 
             phase = "run"
             outputs, extra_outputs = {}, {}
@@ -189,23 +226,42 @@ def evaluate(package, source, mode, *, on_event=None, cancel=None, compiler=None
                         command = boxed_argv(command, work, "run", executable, pkg.file_io)
                     limits = pkg.limits(number, extra=extra)
                     # The stack is part of this case's memory budget for every compiler.
-                    item = run_program(command, work, stdin, stdout, err, *limits,
-                                       stack_by_memory=True)
+                    if peer:
+                        # Only the peer sees the hidden pair. The two sandboxes
+                        # are connected solely through their relayed pipes.
+                        peer_command = boxed_argv([str(peer_bin)], case_dir, "run",
+                                                  peer_bin, interactor=True)
+                        item = run_interactive(command, peer_command, work, case_dir,
+                                               actual, err, *limits, cancel=cancel)
+                        if item["status"] == "TLE" and item.get("message", "").startswith("交互等待超时"):
+                            item["interaction_timeout"] = True
+                    else:
+                        item = run_program(command, work, stdin, stdout, err, *limits,
+                                           stack_by_memory=True)
+                    if scored_color:
+                        item.update(score=0, max_score=COLOR_POINTS[number - 1])
                     if boxed and item["status"] == "ERROR":
                         reason = environment_reason(item.get("message", ""))
+                        if peer and reason == "runner":
+                            reason = "interactor"
                         result["environment_reason"] = reason
                         item["message"] = environment_summary(phase, reason)
-                    if item["status"] == "OK":
+                    if item["status"] == "OK" and not peer:
                         if not actual.is_file():
                             item.update(status="WA", message="找不到指定的输出文件")
                         elif actual.stat().st_size > limits[2] * (1 << 20):
                             item.update(status="OLE", message="输出文件超过大小限制")
                         else:
-                            item["status"], item["message"] = pkg.compare(expected, actual)
+                            if scored_color:
+                                item.update(grade_color(inp, actual, number))
+                            else:
+                                item["status"], item["message"] = pkg.compare(expected, actual)
+                                if pkg.function == "color" and extra and item["status"] == "AC":
+                                    item.update(color_sample_feedback(read_diagnostic(err)))
                             if boxed and item["status"] == "ERROR":
                                 result["environment_reason"] = "data"
                                 item["message"] = environment_summary(phase, "data")
-                    if item["status"] == "RE" and err.is_file():
+                    if item["status"] == "RE" and err.is_file() and not (boxed and mode == "full"):
                         diag = read_diagnostic(err)
                         if diag:
                             item["message"] += "\n" + diag
@@ -237,6 +293,8 @@ def evaluate(package, source, mode, *, on_event=None, cancel=None, compiler=None
                 if stopped():
                     return finish("CANCELLED", "评测已停止。")
                 outputs[number] = check(number, mode == "samples")
+                if outputs[number] == "CANCELLED":
+                    return finish("CANCELLED", "评测已停止。")
                 if outputs[number] == "ERROR":
                     return finish("ERROR", f"测试点 {number} 评测失败，请查看详情。")
             qoj_extras = pkg.checker != "noi-text"
@@ -245,9 +303,17 @@ def evaluate(package, source, mode, *, on_event=None, cancel=None, compiler=None
                     if stopped():
                         return finish("CANCELLED", "评测已停止。")
                     extra_outputs[number] = check(number, True)
+                    if extra_outputs[number] == "CANCELLED":
+                        return finish("CANCELLED", "评测已停止。")
                     if extra_outputs[number] == "ERROR":
                         return finish("ERROR", f"附加测试点 {number} 评测失败，请查看详情。")
-            if full_scoring:
+            if full_scoring and scored_color:
+                # A valid report may earn only part of the third test. Each
+                # numbered test is its own independently scored subtask.
+                result["score_parts"] = {"subtask-" + item["number"]: item["score"]
+                                         for item in result["cases"]}
+                result["score"] = sum(result["score_parts"].values())
+            elif full_scoring:
                 result["score"] = pkg.score(outputs, extra_results=extra_outputs if qoj_extras else None)
                 result["score_parts"] = pkg.score_parts(outputs, result["score"])
             passed = sum(s == "AC" for s in outputs.values())

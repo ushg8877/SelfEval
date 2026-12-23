@@ -46,8 +46,34 @@ def _pairs(folder):
     return pairs
 
 
+def _library_files(folder, kind, name):
+    """Import C++ sources only. Never execute organizer code during packaging."""
+    if kind not in ("function", "stdio") or not name or not FILE_BASE.fullmatch(name):
+        raise ValueError("请选择交互方式并填写题目的英文文件名，如 ask。")
+    if not folder:
+        raise ValueError("请选择含 public 子目录的交互库目录。")
+    root = Path(folder).expanduser().resolve(strict=True)
+    public = root / "public"
+    formal = root / "official"
+    if not public.is_dir() or public.is_symlink() or formal.is_symlink():
+        raise ValueError("交互库目录下须有 public 子目录，且库目录不能为符号链接。")
+    if not formal.exists():
+        formal = public
+    sources = ["interactor.cpp"] if kind == "stdio" else [name + ".h", "grader.cpp"]
+    data = {}
+    for subdir, directory, files in (("public", public, sources + [name + ".cpp", "readme.txt"]),
+                                     ("official", formal, sources)):
+        for leaf in files:
+            file = directory / leaf
+            if not file.is_file() or file.is_symlink() or not 1 <= file.stat().st_size <= 512 * 1024:
+                raise ValueError(f"缺失或无效的交互库文件（上限 512 KiB）：{file}")
+            data[subdir + "/" + leaf] = file.read_bytes()
+    return data
+
+
 def build_data_package(output, tests, samples=None, *, seconds=1, memory_mib=1024,
-                       full_score=100, scoring="per-test", file_io=None):
+                       full_score=100, scoring="per-test", file_io=None,
+                       interaction=None, library_dir=None, basename=None):
     """Atomically write a ZIP from two separately selected flat directories."""
     from decimal import Decimal
     output = Path(output).expanduser().absolute()
@@ -81,6 +107,13 @@ def build_data_package(output, tests, samples=None, *, seconds=1, memory_mib=102
               f"full_score {full_score}"]
     if file_io:
         config.append(f"selfeval_file_io {file_io}")
+    library = {}
+    if interaction:
+        if file_io or not public:
+            raise ValueError("交互题需要独立的公开样例目录，不能使用文件读写。")
+        library = _library_files(library_dir, interaction, basename)
+        mode = "interactor" if interaction == "stdio" else "implementer"
+        config += [f"selfeval_{mode} {basename}", f"selfeval_sample_prefix {basename}"]
     if scoring == "all":
         config += ["n_subtasks 1", f"subtask_end_1 {len(formal)}", f"subtask_score_1 {full_score}"]
     with NamedTemporaryFile(dir=output.parent, suffix=".tmp", delete=False) as file:
@@ -88,6 +121,8 @@ def build_data_package(output, tests, samples=None, *, seconds=1, memory_mib=102
     try:
         with ZipFile(stage, "w", ZIP_DEFLATED, compresslevel=3, strict_timestamps=False) as archive:
             archive.writestr("problem.conf", "\n".join(config) + "\n")
+            for entry, contents in library.items():
+                archive.writestr(entry, contents)
             for prefix, pairs in (("", formal), ("ex_", public)):
                 for i, (inp, ans) in enumerate(pairs, 1):
                     archive.write(inp, f"{prefix}{i}.in")
@@ -100,7 +135,7 @@ def build_data_package(output, tests, samples=None, *, seconds=1, memory_mib=102
     return output
 
 
-def choose_data_package(parent, problem_id="", initialdir=None, check_destination=None):
+def choose_data_package(parent, problem_id="", initialdir=None, check_destination=None, basename=""):
     """Modal organizer dialog. Return the saved ZIP path, or None on cancel."""
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
@@ -130,17 +165,48 @@ def choose_data_package(parent, problem_id="", initialdir=None, check_destinatio
     ttk.Label(form, text="计分方式").grid(row=5, column=0, sticky="w", pady=4)
     ttk.Combobox(form, textvariable=score, values=("逐点等分", "全部通过才得分"),
                  state="readonly").grid(row=5, column=1, sticky="ew")
-    file_io = tk.StringVar(win)
-    ttk.Label(form, text="读写文件名（选填）").grid(row=6, column=0, sticky="w", pady=4)
-    ttk.Entry(form, textvariable=file_io).grid(row=6, column=1, sticky="ew")
-    ttk.Label(form, text="留空使用标准输入输出。填写 travel 时读 travel.in、写 travel.out。").grid(
-        row=7, column=0, columnspan=3, sticky="w", pady=(2, 8))
-    ttk.Label(form, text="每个 .in 配同名 .ans 或 .out，按文件名中的数字顺序编号。答案逐行比较。").grid(
-        row=8, column=0, columnspan=3, sticky="w")
+    kinds = {"传统题": None, "双向 I/O 交互": "stdio", "函数交互": "function"}
+    kind = tk.StringVar(win, "传统题")
+    ttk.Label(form, text="评测方式").grid(row=6, column=0, sticky="w", pady=4)
+    ttk.Combobox(form, textvariable=kind, values=tuple(kinds), state="readonly").grid(
+        row=6, column=1, sticky="ew")
+    file_io, library_dir, task = tk.StringVar(win), tk.StringVar(win), tk.StringVar(win, basename)
+    filename = ttk.Label(form)
+    filename.grid(row=7, column=0, sticky="w", pady=4)
+    entry = ttk.Entry(form)
+    entry.grid(row=7, column=1, sticky="ew")
+    def browse_library():
+        selected = filedialog.askdirectory(parent=win, title="选择含 public 子目录的交互库目录",
+                initialdir=library_dir.get() or initialdir or str(Path.home()), mustexist=True)
+        if selected:
+            library_dir.set(selected)
+            if not task.get() and FILE_BASE.fullmatch(Path(selected).name):
+                task.set(Path(selected).name)
+    controls = (ttk.Label(form, text="交互库目录"), ttk.Entry(form, textvariable=library_dir),
+                ttk.Button(form, text="浏览…", command=browse_library))
+    for col, widget in enumerate(controls):
+        widget.grid(row=8, column=col, sticky="ew", padx=(8 if col == 2 else 0, 0), pady=3)
+    hint = ttk.Label(form, justify="left")
+    hint.grid(row=9, column=0, columnspan=3, sticky="w", pady=(3, 0))
+    def switch(*_):
+        mode = kinds[kind.get()]
+        for widget in controls:
+            widget.grid() if mode else widget.grid_remove()
+        filename.configure(text="题目文件名（不含 .cpp）" if mode else "读写文件名（选填）")
+        entry.configure(textvariable=task if mode else file_io)
+        if mode:
+            lib = "interactor.cpp" if mode == "stdio" else "同名 .h 和 grader.cpp"
+            hint.configure(text="公开样例必填。public/ 中放选手模板、readme.txt 和 " + lib +
+                           "。\n可在 official/ 放正式库，省略该目录时复用公开库。")
+        else:
+            hint.configure(text="留空使用标准输入输出。填写 travel 时读 travel.in、写 travel.out。\n"
+                           "每个 .in 配同名 .ans 或 .out，按文件名中的数字顺序编号。")
+    kind.trace_add("write", switch)
+    switch()
     status = tk.StringVar(win)
-    ttk.Label(form, textvariable=status).grid(row=9, column=0, columnspan=3, sticky="w", pady=(6, 0))
+    ttk.Label(form, textvariable=status).grid(row=10, column=0, columnspan=3, sticky="w", pady=(6, 0))
     buttons = ttk.Frame(form)
-    buttons.grid(row=10, column=0, columnspan=3, sticky="e", pady=(8, 0))
+    buttons.grid(row=11, column=0, columnspan=3, sticky="e", pady=(8, 0))
     outcome = Queue()
     saved = None
     busy = False
@@ -185,8 +251,11 @@ def choose_data_package(parent, problem_id="", initialdir=None, check_destinatio
             except (ValueError, OSError, RuntimeError) as error:
                 messagebox.showerror("保存路径有误", str(error), parent=win)
                 return
+        mode = kinds[kind.get()]
         values.update(scoring="per-test" if score.get() == "逐点等分" else "all",
-                      file_io=file_io.get().strip() or None)
+                      file_io=None if mode else file_io.get().strip() or None,
+                      interaction=mode, library_dir=library_dir.get().strip(),
+                      basename=task.get().strip())
         def generate():
             try:
                 path = build_data_package(destination, **values)

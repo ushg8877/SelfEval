@@ -401,6 +401,9 @@ class CandidateWorkspace:
             pid = row["id"]
             folder = self._problem_dir(pid)
             folder.mkdir(exist_ok=True)
+            if row.get("handouts"):
+                self._prepare_handouts(row, folder)
+                continue
             for suffix in (".pdf", ".cpp"):
                 target = folder / (folder.name + suffix)
                 if _missing_file(target):
@@ -416,6 +419,30 @@ class CandidateWorkspace:
                 with ZipFile(BytesIO(self.exam.public(f"samples/{pid}.zip"))) as samples:
                     for target in missing:
                         _supply(target, samples.read("ex_" + target.name))
+
+    def _prepare_handouts(self, row, folder):
+        """Install paper-named samples and the reviewed public, never official, grader."""
+        from packages import Package
+        pid = row["id"]
+        def supply(name, value):
+            target = folder / name
+            if _missing_file(target):
+                _supply(target, value())
+        supply(folder.name + ".pdf", lambda: self.exam.public(f"pdf/{pid}.pdf"))
+        with Package(BytesIO(self.exam.public(f"samples/{pid}.zip"))) as pkg:
+            if pkg.n_samples != row["samples"] or (pkg.library and
+                    (pkg.has_official or pkg.library != folder.name)):
+                raise ValueError("题目附件与试题目录不匹配。")
+            if pkg.library:
+                for name, data in pkg.public_files.items():
+                    supply("使用说明.txt" if name == "readme.txt" else name, lambda: data)
+                if pkg.interactor:
+                    supply("test.py", Path(__file__).with_name("try_interaction.py").read_bytes)
+            else:
+                supply(folder.name + ".cpp", bytes)
+            for i in range(1, pkg.n_samples + 1):
+                for entry, ext in zip(pkg._names(i, True), (".in", ".ans")):
+                    supply(f"{pkg.sample_prefix}{i}{ext}", lambda: pkg.archive.read(pkg._prefix + entry))
 
     def source_path(self, pid):
         folder = self._problem_dir(pid)

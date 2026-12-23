@@ -180,15 +180,21 @@ def public_samples(pkg):
         elif pkg.checker == "yunagi-c-int32":
             for name in ("chk.cpp", "testlib.h"):
                 z.writestr(name, pkg.archive.read(pkg._prefix + name))
-        for rule in ("selfeval_checker", "selfeval_compiler", "selfeval_file_io"):
+        for rule in ("selfeval_checker", "selfeval_compiler", "selfeval_file_io",
+                     "selfeval_function", "selfeval_implementer", "selfeval_interactor",
+                     "selfeval_sample_prefix"):
             if rule in pkg.config:
                 cfg.append(f"{rule} {pkg.config[rule]}")
+        if pkg.library:
+            cfg.append("selfeval_public_only on")
+            for name, data in pkg.public_files.items():
+                z.writestr("public/" + name, data)
         z.writestr("problem.conf", "\n".join(cfg) + "\n")
         for i in range(1, count + 1):
             for name, suffix in zip(pkg._names(i, True), ("in", "ans")):
-                data = pkg.archive.read(pkg._prefix + name)
-                for prefix in ("", "ex_"):
-                    z.writestr(f"{prefix}{i}.{suffix}", data)
+                for prefix in (("ex_",) if pkg.library else ("", "ex_")):
+                    with pkg.archive.open(pkg._prefix + name) as src, z.open(f"{prefix}{i}.{suffix}", "w") as dst:
+                        shutil.copyfileobj(src, dst, 1 << 20)
     return buf.getvalue()
 
 
@@ -227,22 +233,36 @@ def build_exam(spec_path, output, passphrase=None):
             try:
                 data_path = path(row["data"])
                 with Package(data_path) as pkg:
+                    if not pkg.has_official:
+                        raise ValueError("不能用公开样例包代替正式题包。")
+                    if pkg.function and style not in ("oi", "ioi"):
+                        raise ValueError("函数题需要使用 OI 或 IOI 赛制下发选手文件。")
                     sample = public_samples(pkg)
                     if sample:
                         public[f"samples/{key}.zip"] = sample
                     problem = {"id": key, "title": row["title"], "samples": pkg.n_samples,
                                "points": pkg.full_score}
+                    if pkg.custom:
+                        problem["interaction"] = "stdio" if pkg.interactor else "function"
                     if row.get("english_title", "").strip():
                         problem["english_title"] = row["english_title"].strip()
                     if style in ("oi", "ioi"):
-                        problem["basename"] = row.get("basename", pkg.file_io or key)
+                        problem["basename"] = row.get("basename", pkg.library or pkg.file_io or key)
+                        if pkg.library and problem["basename"] != pkg.library:
+                            raise ValueError("交互题目录名与接口名不符。")
+                        if pkg.library or pkg.sample_prefix:
+                            problem["handouts"] = True
                     rows.append(problem)
                 private.write(data_path, key + ".zip")
             except (OSError, ValueError, BadZipFile, KeyError) as exc:
                 raise ValueError(f"题目 {key} 的数据包 {row.get('data', '')}：{exc}") from exc
     if style in ("oi", "ioi"):
         check_basenames({p["id"]: p["basename"] for p in rows})
-    manifest = json.dumps({"format": "selfeval/1", "edition": uuid4().hex, "title": spec["title"],
+    # Prevent older players from starting a timer without supplying the function libraries.
+    layout = "selfeval/1+handouts" if any(r.get("handouts") for r in rows) else "selfeval/1"
+    if any(r.get("interaction") for r in rows):
+        layout = "selfeval/1+interactive"
+    manifest = json.dumps({"format": layout, "edition": uuid4().hex, "title": spec["title"],
                            "style": style, "problems": rows, **settings,
                            "sha256": {k: digest(v) for k,v in public.items()}},
                           ensure_ascii=False, sort_keys=True).encode()
@@ -256,6 +276,17 @@ def build_exam(spec_path, output, passphrase=None):
     finally:
         if stage.exists():
             stage.unlink()
+
+
+_TEST_BLOCK = 1024 * 1024
+_MEMORY_ZIP_LIMIT = 16 * _TEST_BLOCK
+
+
+def _test_buffer(size):
+    if size <= _MEMORY_ZIP_LIMIT:
+        return io.BytesIO()
+    # TemporaryFile is unlinked on Linux and closed even on authentication failure.
+    return tempfile.TemporaryFile(dir=os.environ.get("SELFEVAL_TEMP") or None)
 
 
 class Exam:
@@ -287,7 +318,7 @@ class Exam:
                 if digest(self.raw) != self.fingerprint:
                     raise ValueError("赛包索引校验失败。")
                 self.manifest = json.loads(self.raw)
-        if self.manifest.get("format") != "selfeval/1":
+        if self.manifest.get("format") not in ("selfeval/1", "selfeval/1+handouts", "selfeval/1+interactive"):
             raise ValueError("不支持的比赛包版本。")
         self.title = self.manifest["title"]
         self.problems = self.manifest["problems"]
@@ -358,27 +389,47 @@ class Exam:
             raise ValueError("没有这个题号。")
         Path(target).write_bytes(self.public(f"pdf/{problem_id}.pdf" if problem_id else "booklet.pdf"))
 
-    @contextmanager
-    def test_archive(self, teacher_secret=None):
-        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    def _open_tests(self, sealed, size, teacher_secret, destination):
         from cryptography.exceptions import InvalidTag
-        with ZipFile(self.path) as z:
-            blob = z.read("tests.sealed")
-            if teacher_secret is not None:
-                key = derive(teacher_secret, blob[:16])
-            else:
-                if not self.local_grading:
-                    raise ValueError("这是旧版比赛包，请使用教师通过 --studio enable-local 转换后的赛包。")
-                key = self._data_key
+        from cryptography.hazmat.backends import default_backend
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        if teacher_secret is None and not self.local_grading:
+            raise ValueError("这是旧版比赛包，请使用教师通过 --studio enable-local 转换后的赛包。")
+        # The original AESGCM envelope is salt || nonce || ciphertext || tag.
+        header = sealed.read(28)
+        remaining = size - 28 - 16
         try:
-            plain = AESGCM(key).decrypt(blob[16:28], blob[28:], self.raw)
+            if len(header) != 28 or remaining < 0:
+                raise InvalidTag
+            key = self._data_key if teacher_secret is None else derive(teacher_secret, header[:16])
+            reader = Cipher(algorithms.AES(key), modes.GCM(header[16:]), backend=default_backend()).decryptor()
+            reader.authenticate_additional_data(self.raw)
+            while remaining:
+                block = sealed.read(min(_TEST_BLOCK, remaining))
+                if not block:
+                    raise InvalidTag
+                remaining -= len(block)
+                destination.write(reader.update(block))
+            tag = sealed.read(17)
+            if len(tag) != 16:
+                raise InvalidTag
+            destination.write(reader.finalize_with_tag(tag))
         except (InvalidTag, ValueError):
             raise ValueError("无法验证正式数据，请检查赛包及出题人口令。") from None
-        del blob
-        with ZipFile(io.BytesIO(plain)) as z:
-            if sorted(z.namelist()) != sorted(i + ".zip" for i in self.ids):
-                raise ValueError("正式数据的题号与比赛索引不一致。")
-            yield z
+        # Do not interpret or return any plaintext until the entire tag has verified.
+        destination.seek(0)
+
+    @contextmanager
+    def test_archive(self, teacher_secret=None):
+        with ZipFile(self.path) as pack:
+            entry = pack.getinfo("tests.sealed")
+            with _test_buffer(entry.file_size) as plain:
+                with pack.open(entry) as sealed:
+                    self._open_tests(sealed, entry.file_size, teacher_secret, plain)
+                with ZipFile(plain) as tests:
+                    if sorted(tests.namelist()) != sorted(i + ".zip" for i in self.ids):
+                        raise ValueError("正式数据的题号与比赛索引不一致。")
+                    yield tests
 
     def unlock(self, secret, dest):
         with self.test_archive(secret) as z:
@@ -425,8 +476,15 @@ def student_result(exam, result, *, upsolve=False):
     cases = []
     if show_scores or status == "AC":
         # Checker messages and contestant stderr can contain private test data.
-        cases = [{key: item[key] for key in ("number", "status", "time_ms", "memory_kb", "extra") if key in item}
+        keys = ("number", "status", "time_ms", "memory_kb", "extra")
+        if show_scores:
+            keys += ("score", "max_score", "queries")
+        cases = [{key: item[key] for key in keys if key in item}
                  for item in result.get("cases", ())]
+        if show_scores:
+            for case, item in zip(cases, result.get("cases", ())):
+                if case.get("status") == "TLE" and item.get("interaction_timeout") is True:
+                    case["message"] = "交互等待超时，请检查读写顺序，并在每次输出后刷新缓冲区。"
     if show_scores:
         score, maximum = result.get("score"), result.get("max_score")
         if status == "ERROR":
@@ -435,6 +493,8 @@ def student_result(exam, result, *, upsolve=False):
             summary = "评测已停止。"
         elif score is not None and maximum is not None:
             summary = f"{status} · 本次得分 {score:g}/{maximum:g}"
+            if any("message" in c for c in cases):
+                summary += " · 交互等待超时，请检查读写顺序和刷新操作"
         else:
             summary = status
         return dict(status=status, summary=summary,
@@ -453,7 +513,13 @@ def student_result(exam, result, *, upsolve=False):
 
 def _official_result(archive, pid, source, cancel=None):
     from judge import evaluate
-    with io.BytesIO(archive.read(pid + ".zip")) as data:
+    # A ZipExtFile can re-read the whole member on every backwards seek on
+    # older Python. Copy once into a seekable buffer, in bounded chunks.
+    entry = archive.getinfo(pid + ".zip")
+    with _test_buffer(entry.file_size) as data:
+        with archive.open(entry) as member:
+            shutil.copyfileobj(member, data, _TEST_BLOCK)
+        data.seek(0)
         return evaluate(data, source, "full", cancel=cancel, boxed=True, compiler="/usr/bin/g++")
 
 

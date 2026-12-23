@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 from packages import COMPILERS, FILE_BASE
+from function_grader import grader_filenames
 
 
 def _regular(path):
@@ -13,12 +14,13 @@ def _regular(path):
         raise ValueError("隔离评测仅接受普通文件，不能使用链接。")
 
 
-def boxed_argv(argv, cwd, phase, executable, file_io=None):
+def boxed_argv(argv, cwd, phase, executable, file_io=None, *, function=None, official=False,
+               interactor=False):
     # Only search system paths. The caller cannot choose the isolation tool.
     bwrap = shutil.which("bwrap", path="/usr/bin:/bin")
     if not bwrap:
         raise RuntimeError("本机缺少 bubblewrap，请安装后重试。")
-    if phase not in ("compile", "run"):
+    if phase not in ("compile", "run") or (interactor and (phase != "run" or file_io or function)):
         raise ValueError("未知隔离阶段")
     executable = Path(executable).absolute()
     args = [bwrap, "--unshare-all", "--unshare-user", "--unshare-net",
@@ -41,10 +43,13 @@ def boxed_argv(argv, cwd, phase, executable, file_io=None):
             args += ["--ro-bind", name, name]
 
     if phase == "compile":
-        if len(argv) != 7 or tuple(argv[1:4]) not in COMPILERS.values():
+        library = grader_filenames(function, official) if function else ()
+        if len(argv) != (8 if library else 7) or tuple(argv[1:4]) not in COMPILERS.values():
             raise ValueError("隔离编译参数无效")
-        if argv[5] != "-o" or Path(argv[6]).absolute() != executable or executable.name != "solution":
+        if argv[-2] != "-o" or Path(argv[-1]).absolute() != executable or executable.name != "solution":
             raise ValueError("隔离编译目标无效")
+        if library and tuple(argv[4:6]) != ("./main.cpp", "./grader.cpp"):
+            raise ValueError("隔离编译的函数题源文件无效")
         compiler = Path(argv[0]).resolve(strict=True)
         if compiler.parent != Path("/usr/bin") or not os.access(str(compiler), os.X_OK):
             raise ValueError("本机正式评测需要 /usr/bin 内的系统 C++ 编译器。")
@@ -55,16 +60,29 @@ def boxed_argv(argv, cwd, phase, executable, file_io=None):
         _regular(source)
         if executable.parent.is_symlink() or any(executable.parent.iterdir()):
             raise ValueError("隔离编译需要全新的产物目录")
-        args += ["--dir", "/src", "--ro-bind", str(source), "/src/main.cpp",
-                 "--bind", str(executable.parent), "/build", "--chdir", "/src",
-                 "--", str(compiler), *argv[1:4],
-                 "/src/main.cpp", "-o", "/build/solution"]
+        args += ["--dir", "/src", "--ro-bind", str(source), "/src/main.cpp"]
+        for name in library:
+            path = source.parent / name
+            _regular(path)
+            args += ["--ro-bind", str(path), "/src/" + name]
+        args += ["--bind", str(executable.parent), "/build", "--chdir", "/src",
+                 "--", str(compiler), *argv[1:4], "/src/main.cpp"]
+        if library:
+            args.append("/src/grader.cpp")
+        args += ["-o", "/build/solution"]
     else:
         if len(argv) != 1 or Path(argv[0]).absolute() != executable:
             raise ValueError("隔离运行目标无效")
         _regular(executable)
         run_dir = "/tmp"
-        if file_io is not None:
+        if interactor:
+            run_dir = "/problem"
+            args += ["--dir", run_dir]
+            for name in ("input.txt", "answer.txt"):
+                path = Path(cwd) / name
+                _regular(path)
+                args += ["--ro-bind", str(path), run_dir + "/" + name]
+        elif file_io is not None:
             if not FILE_BASE.fullmatch(file_io):
                 raise ValueError("文件名前缀无效")
             run_dir = "/work"

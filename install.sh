@@ -42,6 +42,7 @@ def install(source):
     versions.mkdir(parents=True, exist_ok=True)
     files = [source / name for name in (
         "selfeval", "gui.py", "history.py", "menu.py", "candidate.py", "final_round.py", "exam.py", "judge.py",
+        "function_grader.py", "duplex.py", "try_interaction.py",
         "packages.py", "linuxrunner.py", "meter.c", "boxed.py", "studio.py", "studio_data.py", "service.py",
         "selfeval-studio", "selfeval-studio.desktop", "docs/manual-zh.pdf",
         "README.md", "install.sh", "selfeval.svg", "selfeval.desktop", "selfeval-mime.xml")]

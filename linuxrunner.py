@@ -44,7 +44,7 @@ def _meter_binary():
 class _Meter:
     """Receive the actual exec child's host PID, then its kernel peak at exit."""
 
-    def __init__(self, argv, boxed, sender, receiver):
+    def __init__(self, argv, boxed, sender, receiver, *, private_stdio=False):
         binary = _meter_binary()
         self.receiver = receiver
         self.receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
@@ -58,7 +58,8 @@ class _Meter:
             # Put the mount before bwrap remounts the sandbox root read-only.
             split = args.index("--")
             mount = args.index("--remount-ro") if "--remount-ro" in args[:split] else split
-            args[split + 1:split + 1] = ["/selfeval-meter", fd]
+            helper = ["/selfeval-meter", "--pipes", fd] if private_stdio else ["/selfeval-meter", fd]
+            args[split + 1:split + 1] = helper
             args[mount:mount] = ["--ro-bind", binary, "/selfeval-meter"]
         else:
             args = [binary, fd] + args
@@ -236,19 +237,13 @@ def _run(argv, cwd, stdin_path, stdout_path, stderr_path, time_limit, memory_mb,
                             time_limit, memory_mb, output_mb, stack_by_memory)
 
 
-def _run_metered(meter, sender, boxed, cwd, stdin_path, stdout_path, stderr_path,
-                 time_limit, memory_mb, output_mb, stack_by_memory):
+def _limited_command(meter, boxed, time_limit, memory_bytes, output_bytes, stack_by_memory):
     # Ubuntu's util-linux prlimit performs setup in a native child and then
     # execs the submission. Tk's worker thread never executes Python after fork.
     prlimit = shutil.which("prlimit")
     if not prlimit:
         raise RuntimeError("缺少 prlimit，请安装 Linux 的 util-linux 软件包。")
-    memory_bytes = int(memory_mb * 1024 * 1024)
-    output_bytes = int(output_mb * 1024 * 1024)
     cpu_soft_limit = max(1, math.ceil(time_limit))
-    wall_limit = 3 * time_limit + 1
-    ticks_per_second = os.sysconf("SC_CLK_TCK")
-    page_kb = os.sysconf("SC_PAGE_SIZE") // 1024
     # Allow one sentinel byte to distinguish exact-limit output from truncation.
     command = [prlimit, "--cpu={}:{}".format(cpu_soft_limit, cpu_soft_limit + 1),
                "--as={}".format(memory_bytes), "--fsize={}".format(output_bytes + 1),
@@ -258,15 +253,26 @@ def _run_metered(meter, sender, boxed, cwd, stdin_path, stdout_path, stderr_path
         hard = resource.getrlimit(resource.RLIMIT_STACK)[1]
         stack = memory_bytes if hard == resource.RLIM_INFINITY else min(memory_bytes, hard)
         command.insert(1, "--stack={}".format(stack))
-    status, message = "OK", ""
-    max_rss_kb = 0
-    max_cpu = 0
     # Focal's bubblewrap predates --clearenv. Give its process an allowlisted
     # environment at spawn rather than inheriting service credentials at all.
     env = {"PATH": "/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp",
            "LANG": "C", "LC_ALL": "C"} if boxed else None
     if boxed:
         command.insert(1, "--nproc={}".format(_boxed_process_limit()))
+    return command, env
+
+
+def _run_metered(meter, sender, boxed, cwd, stdin_path, stdout_path, stderr_path,
+                 time_limit, memory_mb, output_mb, stack_by_memory):
+    memory_bytes = int(memory_mb * 1024 * 1024)
+    output_bytes = int(output_mb * 1024 * 1024)
+    command, env = _limited_command(meter, boxed, time_limit, memory_bytes, output_bytes, stack_by_memory)
+    wall_limit = 3 * time_limit + 1
+    ticks_per_second = os.sysconf("SC_CLK_TCK")
+    page_kb = os.sysconf("SC_PAGE_SIZE") // 1024
+    status, message = "OK", ""
+    max_rss_kb = 0
+    max_cpu = 0
     with open(stdin_path, "rb") as inp, open(stdout_path, "wb", buffering=0) as out, open(stderr_path, "wb", buffering=0) as err:
         started = time.monotonic()
         stdio = [subprocess.PIPE] * 3 if boxed else [inp, out, err]

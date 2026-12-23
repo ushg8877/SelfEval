@@ -49,8 +49,13 @@ def submit_batch(exam, submissions, *, submitted_at=None, upsolve=False):
             print(f"{exam.problem_label(pid)}　{result['summary']}")
         for case in result["cases"]:
             memory = "—" if case["memory_kb"] is None else f"{case['memory_kb']} KiB"
+            detail = case.get("message", "")
+            if not detail and "max_score" in case:
+                detail = f"得分 {case['score']:g}/{case['max_score']:g}"
+                if "queries" in case:
+                    detail += f"，最大询问次数 {case['queries']}"
             print(f"{case['number']:>5}  {case['status']:5}  {case['time_ms']:8} ms  "
-                  f"{memory:>12}  {case.get('message', '')}")
+                  f"{memory:>12}  {detail}")
         if result.get("diagnostic"):
             print(result["diagnostic"])
         if result["status"] != "AC":
@@ -78,6 +83,11 @@ def final_report(workspace):
     for pid in exam.ids:
         result = results[pid]
         print(f"{exam.problem_label(pid)}　{result['score']:g}/{result['max_score']:g}　{result['status']}　{result['summary']}")
+        for point in result.get("cases", []):
+            text = f"  测试点 {point['number']}　{point['status']}　{point['score']:g}/{point['max_score']:g}"
+            if "queries" in point:
+                text += f"　最大询问次数 {point['queries']}"
+            print(text)
     total = sum(r["score"] for r in results.values())
     maximum = sum(r["max_score"] for r in results.values())
     print(f"总分  {total:g}/{maximum:g}")

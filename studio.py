@@ -353,14 +353,20 @@ def configure_gui(root):
                 draft["problems"].append({"pdf": fields["pdf"].get().strip()})
                 protect_output(path, draft, base(), current)
             chosen = choose_data_package(dialog, problem_id=fields["id"].get(), initialdir=base(),
+                                         basename=fields["basename"].get().strip(),
                                          check_destination=check_destination)
             if chosen:
                 fields["data"].set(str(chosen))
+                if style.get() in ("oi", "ioi"):
+                    from packages import Package
+                    with Package(chosen) as imported:
+                        if imported.library:
+                            fields["basename"].set(imported.library)
         ttk.Button(form, text="从数据目录制作…", command=import_data).grid(row=5, column=1, sticky="w", pady=3)
         if style.get() in ("oi", "ioi"):
             ttk.Label(form, text="源文件名（不含 .cpp）").grid(row=6, column=0, sticky="w")
             ttk.Entry(form, textvariable=fields["basename"]).grid(row=6, column=1, columnspan=2, sticky="ew")
-            ttk.Label(form, text="留空时使用数据包的文件读写名，或使用题号。").grid(
+            ttk.Label(form, text="留空时优先使用交互库名称、读写文件名，其次使用题号。").grid(
                 row=7, column=1, columnspan=2, sticky="w")
         def accept():
             item = dict(initial, **{key: v.get().strip() for key, v in fields.items()})

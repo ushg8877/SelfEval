@@ -173,6 +173,13 @@ def grade_final(workspace, judge):
                         error = verdict.get("summary") or "终场评测未完成，请重试。"
                         continue
                     report = {key: verdict.get(key) for key in ("status", "summary", "score", "max_score")}
+                    # Preserve numeric case feedback for scored reports. Do not
+                    # include private diagnostics, reference answers or stderr.
+                    fields = ("number", "status", "score", "max_score", "queries", "time_ms", "memory_kb")
+                    scored = [{k: v[k] for k in fields if k in v}
+                              for v in verdict.get("cases", ()) if "max_score" in v]
+                    if scored:
+                        report["cases"] = scored
                     db.execute("UPDATE answers SET result = ? WHERE problem = ?",
                                (json.dumps(report, ensure_ascii=False), pid))
         if error:
