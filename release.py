@@ -14,16 +14,14 @@ ROOT = Path(__file__).resolve().parent
 PLAYER = (
     "README.md", "selfeval", "selfeval-studio", "install.sh", "selfeval.desktop",
     "selfeval-studio.desktop", "selfeval.svg", "selfeval-mime.xml", "meter.c",
-    "boxed.py", "candidate.py", "exam.py", "final_round.py", "gui.py", "judge.py",
+    "boxed.py", "candidate.py", "exam.py", "final_round.py", "gui.py", "history.py", "judge.py",
     "linuxrunner.py", "menu.py", "packages.py", "service.py", "studio.py", "studio_data.py",
     "docs/manual-zh.pdf",
 )
 SOURCE = PLAYER + (
     ".gitignore", ".gitattributes", "debian_package.py", "release.py",
     "docs/manual_zh.py", "examples/make_demo.py",
-    "tests/test_studio.py", "tests/test_studio_data.py", "tests/test_release.py",
-    "tests/test_student_feedback.py",
-)
+) + tuple("tests/" + f.name for f in sorted((ROOT / "tests").glob("*.py")) if f.is_file())
 EXECUTABLES = {"selfeval", "selfeval-studio", "install.sh"}
 
 

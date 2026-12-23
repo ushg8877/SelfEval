@@ -62,6 +62,8 @@ def read_draft(path):
             raise ValueError(f"草稿字段 {key} 应为文本。")
     if type(draft.get("duration_minutes", "")) not in (int, str):
         raise ValueError("草稿字段 duration_minutes 应为分钟数。")
+    if draft["style"] == "oi" and type(draft.get("oi_submission_limit", "")) not in (int, str):
+        raise ValueError("草稿字段 oi_submission_limit 应为自测次数。")
     for i, row in enumerate(draft["problems"], 1):
         if not isinstance(row, dict):
             raise ValueError(f"第 {i} 道题的资料格式有误。")
@@ -88,7 +90,7 @@ def save_draft(path, spec, base):
 
 
 def export_spec(draft):
-    from exam import contest_duration, contest_start, identifiers
+    from exam import contest_duration, contest_oi_submission_limit, contest_start, identifiers
     spec = deepcopy(draft)
     if not spec.get("title", "").strip():
         raise ValueError("请填写比赛名称。")
@@ -96,6 +98,8 @@ def export_spec(draft):
         raise ValueError("请至少添加一道题。")
     if len(spec["problems"]) > 100:
         raise ValueError("每场比赛最多支持 100 道题。")
+    if spec.get("style") == "oi":
+        spec["oi_submission_limit"] = contest_oi_submission_limit(spec)
     if "duration_minutes" in spec:
         spec["duration_minutes"] = contest_duration(spec["duration_minutes"])
     if "starts_at" in spec:
@@ -119,7 +123,7 @@ def export_spec(draft):
 def configure_gui(root):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
-    from exam import contest_start
+    from exam import DEFAULT_OI_SUBMISSION_LIMIT, contest_start
     from gui import install_picker_geometry
 
     install_picker_geometry(root)
@@ -130,9 +134,10 @@ def configure_gui(root):
     pane = ttk.Frame(root, padding=18)
     pane.pack(fill="both", expand=True)
     pane.columnconfigure(1, weight=1)
-    pane.rowconfigure(6, weight=1)
+    pane.rowconfigure(7, weight=1)
     title, booklet = tk.StringVar(), tk.StringVar()
     minutes, starts = tk.StringVar(), tk.StringVar()
+    oi_limit = tk.StringVar(value=str(DEFAULT_OI_SUBMISSION_LIMIT))
     style = tk.StringVar(value="standard")
     status = tk.StringVar(value="")
     rows = []
@@ -149,6 +154,12 @@ def configure_gui(root):
         spec = dict(extra, title=title.get().strip(), pdf=booklet.get().strip(),
                     style=style.get(), problems=deepcopy(rows))
         duration, start = minutes.get().strip(), starts.get().strip()
+        if style.get() == "oi":
+            limit = oi_limit.get().strip()
+            try:
+                spec["oi_submission_limit"] = int(limit) if limit.isascii() and limit.isdecimal() else limit
+            except ValueError:
+                spec["oi_submission_limit"] = limit  # Keep incomplete input editable in the draft.
         if duration:
             spec["duration_minutes"] = int(duration) if duration.isascii() and duration.isdecimal() and len(duration) < 16 else duration
         if start:
@@ -168,10 +179,11 @@ def configure_gui(root):
         nonlocal current, saved, extra
         current = path
         extra = {k: v for k, v in draft.items() if k not in
-                 ("title", "pdf", "style", "problems", "duration_minutes", "starts_at")}
+                 ("title", "pdf", "style", "problems", "duration_minutes", "starts_at", "oi_submission_limit")}
         title.set(draft.get("title", ""))
         booklet.set(draft.get("pdf", ""))
         minutes.set(str(draft.get("duration_minutes", "")))
+        oi_limit.set(str(draft.get("oi_submission_limit", DEFAULT_OI_SUBMISSION_LIMIT)))
         starts.set(draft.get("starts_at", ""))
         style.set(draft.get("style", "standard"))
         rows[:] = draft.get("problems", [])
@@ -272,9 +284,15 @@ def configure_gui(root):
     start_row.grid(row=4, column=1, columnspan=2, sticky="w")
     ttk.Entry(start_row, textvariable=starts, width=28).pack(side="left")
     ttk.Label(start_row, text="如 2026-11-21 09:00，留空可随时开始").pack(side="left", padx=8)
+    limit_label = ttk.Label(pane, text="赛中自测次数上限")
+    limit_label.grid(row=5, column=0, sticky="w", pady=4)
+    limit_row = ttk.Frame(pane)
+    limit_row.grid(row=5, column=1, columnspan=2, sticky="w")
+    ttk.Entry(limit_row, textvariable=oi_limit, width=8).pack(side="left")
+    ttk.Label(limit_row, text="多题一起提交计 1 次，填 0 可关闭赛中自测").pack(side="left", padx=8)
     columns = ("id", "title", "english_title", "basename", "pdf", "data")
     table = ttk.Frame(pane)
-    table.grid(row=6, column=0, columnspan=3, sticky="nsew")
+    table.grid(row=7, column=0, columnspan=3, sticky="nsew")
     table.rowconfigure(0, weight=1)
     table.columnconfigure(0, weight=1)
     tree = ttk.Treeview(table, show="headings", columns=columns, selectmode="browse", height=6)
@@ -381,13 +399,18 @@ def configure_gui(root):
             refresh(new)
             update_title()
     bar = ttk.Frame(pane)
-    bar.grid(row=5, column=0, columnspan=3, sticky="ew", pady=(12, 6))
+    bar.grid(row=6, column=0, columnspan=3, sticky="ew", pady=(12, 6))
     for label, method in (("添加题目", lambda: edit(True)), ("编辑", edit), ("移除", remove),
                           ("上移", lambda: move(-1)), ("下移", lambda: move(1))):
         ttk.Button(bar, text=label, width=-1, command=method).pack(side="left", padx=(0, 5))
     def show_style():
         visible = columns if style.get() in ("oi", "ioi") else tuple(c for c in columns if c != "basename")
         tree.configure(displaycolumns=visible)
+        for widget in (limit_label, limit_row):
+            if style.get() == "oi":
+                widget.grid()
+            else:
+                widget.grid_remove()
     for value, caption in (("standard", "ICPC"), ("ioi", "IOI"), ("oi", "OI")):
         ttk.Radiobutton(bar, text=caption, variable=style, value=value,
                         command=show_style).pack(side="right", padx=(8, 0))
@@ -454,7 +477,7 @@ def configure_gui(root):
     go.grid(row=9, column=2, sticky="e", pady=8)
     ttk.Label(pane, textvariable=status, wraplength=530).grid(row=9, column=0, columnspan=2, sticky="w", pady=8)
     root.protocol("WM_DELETE_WINDOW", close)
-    for variable in (style, title, minutes, starts, booklet):
+    for variable in (style, title, minutes, starts, booklet, oi_limit):
         variable.trace_add("write", update_title)
     install({}, None)
     for sequence, action in (("<Control-n>", new_project), ("<Control-o>", open_project), ("<Control-s>", save)):

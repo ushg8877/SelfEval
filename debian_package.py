@@ -8,7 +8,7 @@ import tarfile
 
 APP = "kamome-selfeval"
 BASE = "usr/share/" + APP
-VERSION = "1.2.1"
+VERSION = "1.4.2"
 
 
 def tar_gz(files):
@@ -37,7 +37,7 @@ def write_member(stream, name, data):
         stream.write(b"\n")
 
 
-def build(player, destination):
+def build(player, destination, *, bundled_exam=None):
     files = {}
     with tarfile.open(player, "r:gz") as archive:
         for member in archive:
@@ -64,12 +64,16 @@ def build(player, destination):
         raise ValueError("desktop entry must launch the installed application")
     if "Icon=selfeval" not in desktop.splitlines() or "usr/share/icons/hicolor/scalable/apps/selfeval.svg" not in files:
         raise ValueError("desktop icon missing")
-    for required in ("selfeval", "selfeval-studio", "studio.py", "studio_data.py", "gui.py", "meter.c"):
+    for required in ("selfeval", "selfeval-studio", "studio.py", "studio_data.py", "gui.py",
+                     "candidate.py", "exam.py", "history.py", "final_round.py", "meter.c"):
         if BASE + "/" + required not in files:
             raise ValueError("missing application file: " + required)
     wrapper = '#!/bin/sh\nexec /bin/sh /usr/share/kamome-selfeval/selfeval "$@"\n'
     files["usr/bin/" + APP] = (wrapper.encode(), 0o755)
     files["usr/bin/selfeval-studio"] = (wrapper.replace('/selfeval "$@"', '/selfeval-studio "$@"').encode(), 0o755)
+    # Only an explicitly requested local build may add a contest to the installed player.
+    if bundled_exam is not None:
+        files[BASE + "/contest.seexam"] = (Path(bundled_exam).read_bytes(), 0o644)
     kib = sum((len(data) + 1023) // 1024 for data, _ in files.values())
     control = f"""Package: {APP}
 Version: {VERSION}

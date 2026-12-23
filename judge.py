@@ -188,8 +188,9 @@ def evaluate(package, source, mode, *, on_event=None, cancel=None, compiler=None
                     if boxed:
                         command = boxed_argv(command, work, "run", executable, pkg.file_io)
                     limits = pkg.limits(number, extra=extra)
+                    # The stack is part of this case's memory budget for every compiler.
                     item = run_program(command, work, stdin, stdout, err, *limits,
-                                       stack_by_memory=pkg.compiler == "c++14")
+                                       stack_by_memory=True)
                     if boxed and item["status"] == "ERROR":
                         reason = environment_reason(item.get("message", ""))
                         result["environment_reason"] = reason

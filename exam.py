@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sqlite3
 import tempfile
 import time
 import unicodedata
@@ -120,6 +121,16 @@ def contest_style(value):
     return value
 
 
+DEFAULT_OI_SUBMISSION_LIMIT = 25
+
+
+def contest_oi_submission_limit(spec):
+    value = spec.get("oi_submission_limit", DEFAULT_OI_SUBMISSION_LIMIT)
+    if type(value) is not int or value < 0:
+        raise ValueError("OI 赛中自测次数上限须为非负整数。")
+    return value
+
+
 def contest_duration(value):
     if type(value) is not int or value < 1:
         raise ValueError("比赛时长须为正整数，单位为分钟。")
@@ -189,11 +200,13 @@ def build_exam(spec_path, output, passphrase=None):
     spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
     identifiers(spec["problems"])
     style = contest_style(spec.get("style", "standard"))
-    schedule = {}
+    settings = {}
+    if style == "oi":
+        settings["oi_submission_limit"] = contest_oi_submission_limit(spec)
     if "duration_minutes" in spec:
-        schedule["duration_minutes"] = contest_duration(spec["duration_minutes"])
+        settings["duration_minutes"] = contest_duration(spec["duration_minutes"])
     if "starts_at" in spec:
-        schedule["starts_at"] = contest_start(spec["starts_at"]).isoformat()
+        settings["starts_at"] = contest_start(spec["starts_at"]).isoformat()
     if not isinstance(spec["title"], str) or not spec["title"].strip():
         raise ValueError("比赛名称不能为空。")
     def path(s):
@@ -230,7 +243,7 @@ def build_exam(spec_path, output, passphrase=None):
     if style in ("oi", "ioi"):
         check_basenames({p["id"]: p["basename"] for p in rows})
     manifest = json.dumps({"format": "selfeval/1", "edition": uuid4().hex, "title": spec["title"],
-                           "style": style, "problems": rows, **schedule,
+                           "style": style, "problems": rows, **settings,
                            "sha256": {k: digest(v) for k,v in public.items()}},
                           ensure_ascii=False, sort_keys=True).encode()
     salt, nonce = os.urandom(16), os.urandom(12)
@@ -308,6 +321,7 @@ class Exam:
             else:
                 self.style = "standard"
                 self.basenames = {}
+        self.oi_submission_limit = contest_oi_submission_limit(self.manifest) if self.style == "oi" else None
         self.names = {p["id"]: display_name(p, self.basenames.get(p["id"])) for p in self.problems}
 
     def problem_label(self, pid):
@@ -400,19 +414,20 @@ def error_result(message):
     return dict(status="ERROR", summary=str(message), diagnostic="", cases=[], score=None, max_score=None)
 
 
-def student_result(exam, result):
-    if exam.style == "oi":
+def student_result(exam, result, *, upsolve=False):
+    if exam.style == "oi" and not upsolve:
         return result
+    show_scores = exam.style in ("oi", "ioi")
     status = result["status"]
     if status == "ERROR":
         from judge import environment_summary
         error = environment_summary(result.get("environment_phase"), result.get("environment_reason"))
     cases = []
-    if exam.style == "ioi" or status == "AC":
+    if show_scores or status == "AC":
         # Checker messages and contestant stderr can contain private test data.
         cases = [{key: item[key] for key in ("number", "status", "time_ms", "memory_kb", "extra") if key in item}
                  for item in result.get("cases", ())]
-    if exam.style == "ioi":
+    if show_scores:
         score, maximum = result.get("score"), result.get("max_score")
         if status == "ERROR":
             summary = error
@@ -465,16 +480,20 @@ def judge_exam(exam_path, problem_id, source, mode, *, on_event=None, cancel=Non
     from judge import evaluate
     try:
         e = Exam(exam_path)
-        if problem_id not in e.ids or mode not in ("samples", "full"):
+        if problem_id not in e.ids or mode not in ("samples", "full", "upsolve"):
             raise ValueError("请选择有效的题号和评测模式。")
         if e.style == "oi" and mode == "full":
             raise ValueError("OI 比赛的选手自测仅开放公开样例。")
         if e.style != "oi" and mode == "samples":
             raise ValueError(f"{'IOI' if e.style == 'ioi' else 'ICPC'} 比赛仅开放正式提交。")
         require_contest_started(e)
-        if e.style == "oi" and contest_ended(e):
+        upsolve = mode == "upsolve"
+        if upsolve:
+            from history import require_upsolve
+            require_upsolve(e)
+        elif e.style == "oi" and contest_ended(e, now=submitted_at):
             raise ValueError("OI 比赛已结束，请查看统一正式评测结果。")
-        if e.style != "oi" and contest_ended(e, now=submitted_at):
+        elif e.style != "oi" and contest_ended(e, now=submitted_at):
             raise ValueError("比赛已结束，正式提交已关闭。")
         if on_event:
             on_event({"kind": "progress", "message": "正在评测…"})
@@ -489,10 +508,13 @@ def judge_exam(exam_path, problem_id, source, mode, *, on_event=None, cancel=Non
         if not 0 < Path(source).stat().st_size <= 1024 * 1024:
             raise ValueError("请提交 1 MiB 以内的非空单文件 C++ 源码。")
         with e.test_archive() as archive:
-            result = student_result(e, _official_result(archive, problem_id, source, cancel))
+            result = student_result(e, _official_result(archive, problem_id, source, cancel), upsolve=upsolve)
         if e.style == "ioi" and result["status"] not in ("ERROR", "CANCELLED"):
             from final_round import record_ioi
-            record_ioi(e, problem_id, result)
+            record_ioi(e, problem_id, result, upsolve=upsolve)
+        elif e.style != "ioi":
+            from history import record_progress
+            record_progress(e, problem_id, result, upsolve)
         return result
-    except (ValueError, OSError, BadZipFile, RuntimeError, KeyError, ImportError) as exc:
+    except (ValueError, OSError, sqlite3.Error, BadZipFile, RuntimeError, KeyError, ImportError) as exc:
         return error_result(exc)

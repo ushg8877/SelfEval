@@ -58,7 +58,7 @@ class StudentFeedback(unittest.TestCase):
         self.assertNotIn("private", repr(ioi))
         self.assertEqual(student_result(SimpleNamespace(style="oi"), raw), raw)
 
-    def test_icpc_cli_mixed_batch(self):
+    def test_icpc_cli_separate_submissions(self):
         exam = SimpleNamespace(path=Path("contest.seexam"), style="standard", ids=["A", "B"],
                                problem_label=lambda pid: pid, test_archive=lambda: nullcontext(None))
         with tempfile.NamedTemporaryFile(suffix=".cpp") as source:
@@ -66,11 +66,15 @@ class StudentFeedback(unittest.TestCase):
             source.flush()
             src = Path(source.name)
             with patch("exam.Exam", return_value=exam), patch("candidate.require_contest_started"), \
+                    patch("history.record_progress"), \
                     patch("candidate.contest_ended", return_value=False), \
                     patch("exam._official_result", side_effect=[judge_result("AC"), judge_result("WA")]):
                 output = StringIO()
                 with redirect_stdout(output):
-                    code = submit_batch(exam, [("A", src), ("B", src)])
+                    with self.assertRaisesRegex(ValueError, "只能提交一道题"):
+                        submit_batch(exam, [("A", src), ("B", src)])
+                    self.assertEqual(submit_batch(exam, [("A", src)]), 0)
+                    code = submit_batch(exam, [("B", src)])
         self.assertEqual(code, 1)
         accepted, failed = output.getvalue().split("B　", 1)
         self.assertIn("附加 1", accepted)

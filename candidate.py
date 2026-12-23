@@ -1,6 +1,7 @@
 """Remember the directory chosen at open and prepare materials at contest start."""
 import errno
 from contextlib import closing
+from datetime import datetime
 from io import BytesIO
 import json
 import math
@@ -10,6 +11,7 @@ from pathlib import Path
 import stat
 import time
 from tempfile import NamedTemporaryFile
+from typing import NamedTuple, Optional
 from zipfile import ZipFile
 
 
@@ -54,9 +56,27 @@ def last_gui_session():
 
 
 def remember_gui_session(exam, workspace, entered, pid, view, **feedback):
-    _remember(_state_root() / "last-session.json",
-              dict(exam_path=str(exam.path), fingerprint=exam.fingerprint, directory=str(workspace.root),
-                   entered=entered, deadline=workspace.deadline, pid=pid, view=view, **feedback))
+    session = dict(exam_path=str(exam.path), fingerprint=exam.fingerprint, directory=str(workspace.root),
+                   entered=entered, deadline=workspace.deadline, pid=pid, view=view, **feedback)
+    _remember(_state_dir(exam) / "gui-session.json", session)
+    _remember(_state_root() / "last-session.json", session)
+
+
+def saved_gui_session(exam):
+    try:
+        session = json.loads((_state_dir(exam) / "gui-session.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        session = last_gui_session()
+    if (isinstance(session, dict) and session.get("fingerprint") == exam.fingerprint
+            and isinstance(session.get("directory"), str)):
+        return session
+    return None
+
+
+def remember_home():
+    session = last_gui_session()
+    if session:
+        _remember(_state_root() / "last-session.json", dict(session, home=True))
 
 
 def last_workspace():
@@ -84,10 +104,9 @@ def legacy_gui_session(exam, directory):
                if len(entry.parent.name) == 64 and all(c in "0123456789abcdef" for c in entry.parent.name)]
     if records != [_state_dir(exam) / "directory.json"] or _saved_directory(records[0]) != directory:
         return None
-    start = _contest_start(exam)
-    deadline = start + exam.duration_minutes * 60 if start is not None and exam.duration_minutes is not None else None
+    clock = contest_clock(exam)
     return dict(exam_path=str(exam.path), fingerprint=exam.fingerprint, directory=str(directory),
-                entered=start is not None, deadline=deadline)
+                entered=clock.start is not None and not clock.waiting, deadline=clock.deadline)
 
 
 def _saved_start(exam):
@@ -98,39 +117,108 @@ def _saved_start(exam):
         return None
 
 
-def _practice_clock(db):
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='clock'").fetchone():
-        row = db.execute("SELECT started FROM clock WHERE id=1").fetchone()
+class ContestClock(NamedTuple):
+    start: Optional[float]
+    scheduled: bool
+    now: float
+    deadline: Optional[float]
+    ended: bool
+
+    @property
+    def waiting(self):
+        return self.scheduled and self.start is not None and self.now < self.start
+
+
+def _boot_time():
+    """Linux elapsed time shared by all processes, including time suspended."""
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        return boot, time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError, ValueError):
+        return None, None
+
+
+def _read_local(exam, db):
+    if db is not None and db.execute("SELECT 1 FROM sqlite_master WHERE name='clock'").fetchone():
+        db.row_factory = sqlite3.Row
+        row = db.execute("SELECT * FROM clock WHERE id=1").fetchone()
         if row:
-            return row[0]
-    return None
+            return dict(row)
+    return {"started": _saved_start(exam)}
 
 
-def _contest_start(exam):
+def _save_local(db, start, scheduled, boot=None, baseline=None):
+    db.execute("CREATE TABLE IF NOT EXISTS clock(id INTEGER PRIMARY KEY, started REAL NOT NULL)")
+    columns = {r[1] for r in db.execute("PRAGMA table_info(clock)")}
+    for key, spec in (("scheduled", "INTEGER NOT NULL DEFAULT 0"), ("boot_id", "TEXT"), ("boot_start", "REAL")):
+        if key not in columns:
+            db.execute(f"ALTER TABLE clock ADD COLUMN {key} {spec}")
+    db.execute("INSERT OR REPLACE INTO clock(id,started,scheduled,boot_id,boot_start) VALUES(1,?,?,?,?)",
+               (start, scheduled, boot, baseline))
+
+
+def _reading(exam, start, scheduled, now):
+    deadline = None
+    ended = False
+    if start is not None:
+        if exam.duration_minutes is not None:
+            deadline = start + exam.duration_minutes * 60
+            ended = now >= deadline
+        else:
+            ended = (_state_dir(exam) / "ended-at.json").is_file()
+    return ContestClock(start, scheduled, now, deadline, ended)
+
+
+def _local_clock(exam, db, *, resume=False):
+    row = _read_local(exam, db)
+    start, scheduled = row["started"], bool(row.get("scheduled"))
+    now = time.time()
+    if start is not None and exam.duration_minutes is not None:
+        boot, ticks = _boot_time()
+        if boot and boot == row.get("boot_id") and row.get("boot_start") is not None:
+            # Express elapsed time in the original start's epoch so submitted_at,
+            # the countdown and the official cutoff use exactly the same units.
+            now = start + max(0.0, ticks - row["boot_start"])
+        elif boot and resume and (not scheduled or now >= start):
+            # First opening after an upgrade/reboot, or a local reservation
+            # reaching its start. Preserve time already spent away from the app.
+            now = max(now, start)
+            _save_local(db, start, scheduled, boot, ticks - (now - start))
+        # Collection is irreversible. In particular an old client may have
+        # collected answers before a user's wall clock was corrected.
+        deadline = start + exam.duration_minutes * 60
+        if now < deadline and exam.style == "oi" and (_state_dir(exam) / "final.sqlite3").is_file():
+            from final_round import snapshot_ready
+            if snapshot_ready(exam):
+                now = deadline
+    return _reading(exam, start, scheduled, now)
+
+
+def contest_clock(exam, *, resume=False):
+    """One coherent reading. Organizer-set contests always follow civil time."""
     if exam.starts_at is not None:
-        return exam.starts_at
+        return _reading(exam, exam.starts_at, True, time.time())
     path = _state_dir(exam) / "practice.sqlite3"
-    if exam.style == "standard" and path.is_file():
-        with closing(sqlite3.connect(path)) as db:
-            start = _practice_clock(db)
-            if start is not None:
-                return start
-    return _saved_start(exam)
+    if not path.is_file() and not (resume and _saved_start(exam) is not None):
+        return _local_clock(exam, None)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE" if resume else "BEGIN")
+        return _local_clock(exam, db, resume=resume)
 
 
 def require_contest_started(exam):
-    exam.require_started()
-    if _contest_start(exam) is None:
+    clock = contest_clock(exam)
+    if clock.start is None:
         raise ValueError("请先选择选手目录，并点击「开始比赛」。")
+    if clock.waiting:
+        when = datetime.fromtimestamp(clock.start).astimezone()
+        raise ValueError(f"比赛尚未开始，将于本地时间 {when:%Y-%m-%d %H:%M:%S %z} 开赛。")
 
 
 def contest_ended(exam, now=None):
-    started = _contest_start(exam)
-    if started is None:
-        return False
-    if exam.duration_minutes is not None:
-        return (time.time() if now is None else now) >= started + exam.duration_minutes * 60
-    return (_state_dir(exam) / "ended-at.json").is_file()
+    """An explicit now represents a submission timestamp from contest_clock."""
+    clock = contest_clock(exam)
+    return clock.ended if now is None or clock.deadline is None else now >= clock.deadline
 
 
 def _missing_file(path):
@@ -182,6 +270,16 @@ def _check_source(path):
         raise ValueError(f"请选择 C++ 源文件：{path}")
 
 
+def validate_selection(exam, ids):
+    if not ids:
+        raise ValueError("请至少选择一道题。")
+    if exam.style != "oi" and len(ids) > 1:
+        raise ValueError("ICPC 和 IOI 每次只能提交一道题。")
+    for pid in ids:
+        if pid not in exam.ids:
+            raise ValueError(f"未知题号：{pid}")
+
+
 _CPP_SUFFIXES = (".cpp", ".cc", ".cxx", ".c++", ".C")
 
 
@@ -221,49 +319,60 @@ class CandidateWorkspace:
             raise ValueError(f"请选择一个比赛目录：{self.root}")
         self.state = _state_dir(exam)
         self.ready = False
-        self.deadline = None
-        if exam.starts_at is not None and exam.duration_minutes is not None:
-            self.deadline = exam.starts_at + exam.duration_minutes * 60
         self.prepare()
         if self.previous(exam) != self.root:
             _remember(self.state / "directory.json", str(self.root))
         recent = _state_root() / "last-directory.json"
         if _saved_directory(recent) != self.root:
             _remember(recent, str(self.root))
+        from history import remember_contest
+        remember_contest(exam, self.root)
 
-    def start(self):
-        self.exam.require_started()
-        if self.exam.style == "standard" and self.exam.starts_at is None:
-            self.state.mkdir(parents=True, exist_ok=True)
-            with closing(sqlite3.connect(self.state / "practice.sqlite3")) as db, db:
-                db.execute("BEGIN IMMEDIATE")
-                db.execute("CREATE TABLE IF NOT EXISTS clock(id INTEGER PRIMARY KEY, started REAL NOT NULL)")
-                started = _practice_clock(db)
-                if started is None:
-                    started = _saved_start(self.exam)
-                now = time.time()
-                minutes = self.exam.duration_minutes
-                if started is None or (minutes is not None and now >= started + minutes * 60):
-                    started = now
-                db.execute("INSERT OR REPLACE INTO clock VALUES(1, ?)", (started,))
-        elif _contest_start(self.exam) is None:
-            self.state.mkdir(parents=True, exist_ok=True)
-            clock = self.state / "started-at.json"
-            _supply(clock, str(time.time()).encode("ascii"))
-            if _contest_start(self.exam) is None:
-                raise ValueError("本场比赛的本地开赛时间记录无效。")
+    @property
+    def start_time(self):
+        return contest_clock(self.exam).start
+
+    def start(self, *, at=None):
+        if self.exam.starts_at is not None:
+            if at is not None:
+                raise ValueError("本场使用出题方指定的开赛时间。")
+            self.exam.require_started()
+            return self.prepare()
+        self.state.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(self.state / "practice.sqlite3")) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            clock = _local_clock(self.exam, db)
+            now = time.time()
+            retry = self.exam.style == "standard" and clock.ended
+            if at is not None:
+                if not math.isfinite(at) or at <= now:
+                    raise ValueError("请选择将来的开赛时间。")
+                if clock.start is not None and not clock.waiting and not retry:
+                    raise ValueError("比赛已经开始，无法修改开赛时间。")
+            if clock.start is None or clock.waiting or retry:
+                if at is None:
+                    _save_local(db, now, False, *_boot_time())
+                else:
+                    _save_local(db, at, True)
         return self.prepare()
 
     def prepare(self):
-        started = _contest_start(self.exam)
-        if started is None or (self.exam.starts_at is not None and time.time() < started):
+        clock = contest_clock(self.exam, resume=True)
+        self.scheduled, self.deadline = clock.scheduled, clock.deadline
+        if clock.start is None or clock.waiting:
+            self.ready = False
             return False
-        if not self.ready and self.exam.style in ("oi", "ioi") and not contest_ended(self.exam):
+        if not self.ready and self.exam.style in ("oi", "ioi") and not clock.ended:
             self._prepare_oi()
-        if self.exam.duration_minutes is not None:
-            self.deadline = started + self.exam.duration_minutes * 60
         self.ready = True
         return True
+
+    def prepare_upsolve(self):
+        from history import require_upsolve
+        require_upsolve(self.exam)
+        # Missing answers must be recorded before creating any blank templates.
+        if self.exam.style in ("oi", "ioi"):
+            self._prepare_oi()
 
     def finish(self):
         require_contest_started(self.exam)
@@ -338,9 +447,11 @@ class CandidateWorkspace:
                         return found
         return self.root / (ids[0] + ".cpp")
 
-    def submission(self, pid):
+    def submission(self, pid, *, upsolve=False):
         require_contest_started(self.exam)
-        if (self.deadline is not None and time.time() >= self.deadline) or contest_ended(self.exam):
+        if upsolve:
+            self.prepare_upsolve()
+        elif contest_ended(self.exam):
             if self.exam.style == "standard" and self.exam.starts_at is None:
                 raise ValueError("本轮练习已结束，请点击「开始比赛」或使用 --start 开始新一轮。")
             raise ValueError("比赛已结束，已停止接收提交。")
